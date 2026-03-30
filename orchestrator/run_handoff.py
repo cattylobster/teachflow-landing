@@ -2,16 +2,23 @@
 """
 run_handoff.py — bounded executor for research-domain handoffs.
 
-Reads a handoff JSON, loads permitted context files, queries news.db if present,
+Reads a handoff JSON, loads permitted context files, queries news.db,
 and writes a structured reply artifact to the reply_to path.
 
-Supported domains:
+Execution status by domain:
   research   — fully executable (queries news.db, writes reply JSON)
-  engineering — route-only (handoff JSON is ready; no auto-execution)
-  ops         — route-only (handoff JSON is ready; no auto-execution)
+  engineering — route-only (handoff JSON ready; no auto-execution, needs Claude)
+  ops         — route-only (handoff JSON ready; human review required)
+  direct      — not routed here; handled by main orchestrator
+
+Safety invariants:
+  - Root MEMORY.md is never read (INFRASTRUCTURE-RULES RULE-004)
+  - Context loading is limited to files listed in the handoff's context_files
+  - No shell commands, no writes outside shared/handoffs/main/
 
 Usage:
     python orchestrator/run_handoff.py shared/handoffs/research/<id>.json
+    python orchestrator/run_handoff.py <path> --dry-run
 """
 
 import argparse
@@ -23,17 +30,25 @@ from datetime import datetime, timezone
 
 WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# Absolute path to root MEMORY.md — never loaded by this executor.
+_ROOT_MEMORY = os.path.normpath(os.path.join(WORKSPACE, "MEMORY.md"))
+
 
 def abs_path(relative: str) -> str:
     return os.path.join(WORKSPACE, relative)
 
 
+def is_root_memory(cf: str) -> bool:
+    """Return True if cf resolves to the workspace root MEMORY.md."""
+    return os.path.normpath(abs_path(cf)) == _ROOT_MEMORY
+
+
 # ---------------------------------------------------------------------------
-# news.db helpers
+# news.db helpers — schema: news_articles, news_clusters
 # ---------------------------------------------------------------------------
 
 def query_news_articles(db_path: str, limit: int = 20) -> list[dict]:
-    """Return recent non-duplicate articles from news_articles table."""
+    """Return recent non-duplicate articles from news_articles."""
     try:
         conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
@@ -49,12 +64,12 @@ def query_news_articles(db_path: str, limit: int = 20) -> list[dict]:
         ).fetchall()
         conn.close()
         return [dict(r) for r in rows]
-    except Exception as exc:
-        return [{"error": str(exc)}]
+    except sqlite3.Error as exc:
+        return [{"error": f"news_articles query failed: {exc}"}]
 
 
 def query_news_clusters(db_path: str, limit: int = 10) -> list[dict]:
-    """Return recent clusters for topic-level context."""
+    """Return recent clusters ordered by last activity."""
     try:
         conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
@@ -69,8 +84,8 @@ def query_news_clusters(db_path: str, limit: int = 10) -> list[dict]:
         ).fetchall()
         conn.close()
         return [dict(r) for r in rows]
-    except Exception as exc:
-        return [{"error": str(exc)}]
+    except sqlite3.Error as exc:
+        return [{"error": f"news_clusters query failed: {exc}"}]
 
 
 # ---------------------------------------------------------------------------
@@ -79,17 +94,18 @@ def query_news_clusters(db_path: str, limit: int = 10) -> list[dict]:
 
 def load_context_files(context_files: list[str]) -> tuple[list[dict], list[dict], list[str]]:
     """
-    Returns (articles, clusters, notes).
-    Only reads files listed in the handoff — never reads root MEMORY.md.
+    Load context files permitted by the handoff.
+    Returns (articles, clusters, load_notes).
+    Never reads root MEMORY.md.
     """
     articles: list[dict] = []
     clusters: list[dict] = []
     notes: list[str] = []
 
     for cf in context_files:
-        # Hard safety check — never read root MEMORY.md
-        if cf == "MEMORY.md" or cf.endswith("/MEMORY.md") and not cf.startswith("shared/"):
-            notes.append(f"SKIPPED {cf} — root MEMORY.md is off-limits")
+        # Hard safety gate — root MEMORY.md is off-limits (RULE-004)
+        if is_root_memory(cf):
+            notes.append(f"SKIPPED {cf} — root MEMORY.md is off-limits (RULE-004)")
             continue
 
         full = abs_path(cf)
@@ -117,6 +133,10 @@ def load_context_files(context_files: list[str]) -> tuple[list[dict], list[dict]
 # ---------------------------------------------------------------------------
 
 def execute_research(handoff: dict) -> dict:
+    """
+    Execute a research handoff: query news.db, format structured reply.
+    Returns the reply dict (caller writes it to disk).
+    """
     context_files = handoff.get("context_files", [])
     articles, clusters, ctx_notes = load_context_files(context_files)
 
@@ -147,21 +167,24 @@ def execute_research(handoff: dict) -> dict:
         "status": "done",
         "task": handoff.get("task", ""),
         "persona": handoff.get("persona"),
+        "execution_tier": handoff.get("execution_tier", "main"),
         "context_loaded": ctx_notes,
         "bullets": bullets,
         "cluster_summary": cluster_summary,
         "article_count": len(articles),
+        "cluster_count": len(clusters),
         "notes": [
             "Executed by run_handoff.py (bounded research executor)",
             "Root MEMORY.md not accessed",
             f"{len(articles)} articles queried from news.db",
+            f"{len(clusters)} clusters queried from news.db",
         ],
     }
     return reply
 
 
 # ---------------------------------------------------------------------------
-# Reply writer
+# Reply writer + handoff mutation
 # ---------------------------------------------------------------------------
 
 def write_reply(handoff: dict, reply: dict) -> str:
@@ -186,8 +209,18 @@ def mark_done(handoff: dict, handoff_path: str) -> None:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Execute a bounded handoff.")
-    parser.add_argument("handoff_file", help="Path to the handoff JSON (relative or absolute)")
+    parser = argparse.ArgumentParser(
+        description="Execute a bounded handoff (research domain only)."
+    )
+    parser.add_argument(
+        "handoff_file",
+        help="Path to the handoff JSON (relative to workspace or absolute)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Execute and print result without writing reply file or marking done",
+    )
     args = parser.parse_args()
 
     handoff_path = args.handoff_file
@@ -203,30 +236,45 @@ def main() -> None:
 
     domain = handoff.get("to", "unknown")
     handoff_id = handoff.get("id", "unknown")
+    tier = handoff.get("execution_tier", "unknown")
 
-    print(f"run_handoff: {handoff_id} → domain={domain}")
+    print(f"run_handoff: {handoff_id} → domain={domain}, tier={tier}")
 
     if domain == "research":
         reply = execute_research(handoff)
+
+        if args.dry_run:
+            print("  status:    dry-run (reply not written)")
+            print(f"  articles:  {reply.get('article_count', 0)}")
+            print(f"  clusters:  {reply.get('cluster_count', 0)}")
+            print(f"  bullets ({len(reply.get('bullets', []))}):")
+            for b in reply.get("bullets", []):
+                print(f"    - {b}")
+            return
+
         reply_path = write_reply(handoff, reply)
         mark_done(handoff, handoff_path)
 
         print(f"  status:        done")
         print(f"  reply written: {reply_path}")
         print(f"  articles:      {reply.get('article_count', 0)}")
+        print(f"  clusters:      {reply.get('cluster_count', 0)}")
         print(f"  bullets ({len(reply.get('bullets', []))}):")
         for b in reply.get("bullets", []):
             print(f"    - {b}")
         if reply.get("cluster_summary"):
-            print(f"  clusters ({len(reply['cluster_summary'])}):")
+            print(f"  cluster_summary ({len(reply['cluster_summary'])}):")
             for c in reply["cluster_summary"]:
                 print(f"    - {c}")
 
     elif domain in ("engineering", "ops"):
         print(f"  status: route-only")
-        print(f"  note:   {domain} domain is not auto-executable yet.")
-        print(f"          Handoff JSON ready at: {handoff_path}")
-        print(f"          Open it and delegate to a human or future agent.")
+        print(f"  tier:   {tier}")
+        if domain == "engineering":
+            print(f"  note:   engineering handoffs require Claude Code (real file changes).")
+        else:
+            print(f"  note:   ops handoffs require human review before execution.")
+        print(f"          Handoff JSON: {handoff_path}")
 
     else:
         print(f"  error: unknown domain '{domain}'", file=sys.stderr)

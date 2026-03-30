@@ -1,12 +1,30 @@
 #!/usr/bin/env python3
 """
-route_task.py — lightweight task router for the OpenClaw workspace.
+route_task.py — orchestrator task router with model-tiered delegation.
 
-Given a task string, classifies it into a domain, optionally assigns a persona,
-writes a handoff JSON to the correct inbox, and logs the decision.
+The main assistant acts as the real orchestrator: it makes the routing decision
+first, then heuristics provide supporting signal. The result encodes:
+  - domain: research | engineering | ops | direct
+  - execution_tier: main | featherless | claude | route-only
+  - persona: optional one-shot persona to activate
+  - auto_execute_safe: whether run_handoff.py may auto-execute this
+  - rationale: why the decision was made
+
+Model-tiering policy:
+  main        — judgment, synthesis, personal, memory-heavy, ambiguous, or
+                final-integration tasks. Always safe; always the default.
+  featherless — bounded, low-context, low-risk subtasks: classification,
+                extraction, reformatting, structured summaries, scoring.
+                No personal data. Spec/artifact is generated; execution is
+                route-only for now (Featherless endpoint not tested live).
+  claude      — real coding, implementation, test-writing, refactor, review.
+                Any task requiring file changes or serious technical work.
+  route-only  — ops tasks touching automation/cron/infra. Written to inbox
+                for human or future agent review; never auto-executed.
 
 Usage:
     python orchestrator/route_task.py "summarize Iran news"
+    python orchestrator/route_task.py "extract topic tags from headlines" --dry-run
     python orchestrator/route_task.py "refactor the news processor" --dry-run
     python orchestrator/route_task.py "remind me to check deadlines" --dry-run
 """
@@ -22,7 +40,9 @@ HANDOFFS_DIR = os.path.join(WORKSPACE, "shared", "handoffs")
 TASK_LOG = os.path.join(WORKSPACE, "orchestrator", "task-log.jsonl")
 
 # ---------------------------------------------------------------------------
-# Classification rules — ordered, first match wins, keywords are substrings
+# Domain classification rules
+# Scored: each domain gets one point per matching keyword. Highest score wins.
+# Falls back to first-match on tie. Falls back to "direct" on zero score.
 # ---------------------------------------------------------------------------
 DOMAIN_RULES = [
     ("research", [
@@ -47,7 +67,9 @@ DOMAIN_RULES = [
     ]),
 ]
 
-# Persona rules — ordered, first keyword match wins
+# ---------------------------------------------------------------------------
+# Persona rules — scored, first winner assigned
+# ---------------------------------------------------------------------------
 PERSONA_RULES = [
     ("news-analyst", [
         "news", "iran", "geopolit", "headlines", "reuters", "aljazeera",
@@ -88,13 +110,34 @@ DEFAULT_CONTEXT = {
     ],
 }
 
+# ---------------------------------------------------------------------------
+# Model-tiering: indicators that shift a research task toward Featherless
+# or keep it with main (judgment/synthesis required).
+# ---------------------------------------------------------------------------
+
+# Featherless-eligible signals: bounded, structured, low-context subtasks
+FEATHERLESS_INDICATORS = [
+    "classify", "categorize", "extract", "reformat", "structure",
+    "list the", "enumerate", "tag", "label", "score",
+    "format", "convert", "parse", "identify topics",
+]
+
+# Main-only signals: judgment, synthesis, personal, ambiguous
+MAIN_INDICATORS = [
+    "what does this mean", "synthesize", "synthesis", "decide",
+    "should i", "what should", "what do you think", "plan",
+    "personal", "my schedule", "remind me", "memory", "assess",
+]
+
+
+# ---------------------------------------------------------------------------
+# Classification helpers
+# ---------------------------------------------------------------------------
 
 def classify_domain(task: str) -> str:
     """
     Score each domain by counting keyword matches; pick the highest score.
     Falls back to first-match ordering when scores tie.
-    This prevents incidental words (e.g. "news" in "news processor") from
-    overriding a clearly stronger domain signal (e.g. "refactor", "unit test").
     """
     task_lower = task.lower()
     scores: dict[str, int] = {}
@@ -105,7 +148,6 @@ def classify_domain(task: str) -> str:
     if best_score == 0:
         return "direct"
 
-    # Return the first domain (in rule order) that achieved the best score
     for domain, _ in DOMAIN_RULES:
         if scores[domain] == best_score:
             return domain
@@ -132,12 +174,85 @@ def choose_persona(task: str, domain: str) -> str | None:
     return None
 
 
+def determine_execution_tier(task: str, domain: str) -> tuple[str, str]:
+    """
+    Returns (tier, rationale).
+
+    tier values:
+      main        — orchestrator handles directly
+      featherless — eligible for Featherless delegation (bounded subtask)
+      claude      — requires Claude Code (coding / file changes)
+      route-only  — handoff written; no auto-execution
+    """
+    task_lower = task.lower()
+
+    if domain == "direct":
+        return (
+            "main",
+            "personal/ambiguous task — stays with orchestrator, no delegation",
+        )
+
+    if domain == "engineering":
+        return (
+            "claude",
+            "coding/implementation task — requires Claude Code with full file access",
+        )
+
+    if domain == "ops":
+        return (
+            "route-only",
+            "ops task touches automation/cron/infra — human review required before execution",
+        )
+
+    if domain == "research":
+        main_hits = [kw for kw in MAIN_INDICATORS if kw in task_lower]
+        if main_hits:
+            return (
+                "main",
+                f"synthesis/judgment signals detected ({', '.join(main_hits[:3])}) — orchestrator handles",
+            )
+
+        fl_hits = [kw for kw in FEATHERLESS_INDICATORS if kw in task_lower]
+        if fl_hits:
+            return (
+                "featherless",
+                f"bounded structured subtask ({', '.join(fl_hits[:3])}) — Featherless-eligible (route/spec-only until endpoint tested)",
+            )
+
+        return (
+            "main",
+            "research task without strong featherless signals — executed directly by orchestrator",
+        )
+
+    return ("main", f"unknown domain '{domain}' — defaults to main")
+
+
+def is_auto_execute_safe(domain: str, tier: str) -> bool:
+    """
+    True only when run_handoff.py can safely auto-execute this without
+    human review. Currently: research tasks assigned to main or featherless.
+    """
+    return domain == "research" and tier in ("main", "featherless")
+
+
+# ---------------------------------------------------------------------------
+# Handoff I/O
+# ---------------------------------------------------------------------------
+
 def make_handoff_id(domain: str) -> str:
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     return f"{domain}-auto-{ts}"
 
 
-def write_handoff(domain: str, task: str, persona: str | None, handoff_id: str) -> str:
+def write_handoff(
+    domain: str,
+    task: str,
+    persona: str | None,
+    handoff_id: str,
+    tier: str,
+    rationale: str,
+    auto_execute_safe: bool,
+) -> str:
     inbox = os.path.join(HANDOFFS_DIR, domain)
     os.makedirs(inbox, exist_ok=True)
 
@@ -149,6 +264,9 @@ def write_handoff(domain: str, task: str, persona: str | None, handoff_id: str) 
         "status": "pending",
         "priority": "normal",
         "task": task,
+        "execution_tier": tier,
+        "auto_execute_safe": auto_execute_safe,
+        "routing_rationale": rationale,
         "context_files": DEFAULT_CONTEXT.get(domain, []),
         "reply_to": "shared/handoffs/main/",
         "constraints": [
@@ -168,8 +286,11 @@ def write_handoff(domain: str, task: str, persona: str | None, handoff_id: str) 
 def log_decision(
     handoff_id: str,
     domain: str,
+    tier: str,
     persona: str | None,
     task: str,
+    rationale: str,
+    auto_execute_safe: bool,
     handoff_path: str | None,
     dry_run: bool,
 ) -> None:
@@ -177,7 +298,10 @@ def log_decision(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "handoff_id": handoff_id,
         "domain": domain,
+        "execution_tier": tier,
         "persona": persona,
+        "auto_execute_safe": auto_execute_safe,
+        "rationale": rationale,
         "task_preview": task[:120],
         "handoff_path": handoff_path,
         "dry_run": dry_run,
@@ -187,9 +311,13 @@ def log_decision(
         f.write(json.dumps(entry) + "\n")
 
 
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Route a task to the correct domain agent."
+        description="Route a task to the correct domain + execution tier."
     )
     parser.add_argument("task", nargs="?", help="Task description string")
     parser.add_argument(
@@ -199,6 +327,7 @@ def main() -> None:
     )
     parser.add_argument("--force-domain", help="Override domain classification")
     parser.add_argument("--force-persona", help="Override persona selection")
+    parser.add_argument("--force-tier", help="Override execution tier")
     args = parser.parse_args()
 
     if not args.task:
@@ -208,26 +337,39 @@ def main() -> None:
     task = args.task
     domain = args.force_domain or classify_domain(task)
     persona = args.force_persona or choose_persona(task, domain)
+    tier, rationale = determine_execution_tier(task, domain)
+    if args.force_tier:
+        tier = args.force_tier
+        rationale = f"manually overridden to {tier}"
+    auto_safe = is_auto_execute_safe(domain, tier)
     handoff_id = make_handoff_id(domain)
 
     handoff_path = None
     if domain != "direct" and not args.dry_run:
-        handoff_path = write_handoff(domain, task, persona, handoff_id)
+        handoff_path = write_handoff(
+            domain, task, persona, handoff_id, tier, rationale, auto_safe
+        )
 
-    log_decision(handoff_id, domain, persona, task, handoff_path, args.dry_run)
+    log_decision(
+        handoff_id, domain, tier, persona, task, rationale,
+        auto_safe, handoff_path, args.dry_run,
+    )
 
     # Human-readable routing summary
     print("Routing decision")
-    print("  task:       " + (task[:80] + "..." if len(task) > 80 else task))
-    print(f"  domain:     {domain}")
-    print(f"  persona:    {persona or '(none)'}")
-    print(f"  handoff_id: {handoff_id}")
+    print("  task:          " + (task[:76] + "..." if len(task) > 76 else task))
+    print(f"  domain:        {domain}")
+    print(f"  execution_tier:{tier}")
+    print(f"  persona:       {persona or '(none)'}")
+    print(f"  auto_execute:  {auto_safe}")
+    print(f"  rationale:     {rationale}")
+    print(f"  handoff_id:    {handoff_id}")
     if handoff_path:
-        print(f"  written to: {handoff_path}")
+        print(f"  written to:    {handoff_path}")
     elif domain == "direct":
-        print("  action:     stays with main (no handoff written)")
+        print("  action:        stays with main (no handoff written)")
     else:
-        print("  action:     dry-run, no files written")
+        print("  action:        dry-run, no files written")
 
 
 if __name__ == "__main__":
