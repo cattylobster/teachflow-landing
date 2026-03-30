@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TeachFlow — Teach smarter, engage better</title>
+  <meta name="description" content="A modern teaching app landing page for lessons, assignments, progress tracking, and better student engagement." />
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: rgba(255,255,255,0.08);
+      --panel-2: rgba(255,255,255,0.05);
+      --text: #ecf2ff;
+      --muted: #b7c3e0;
+      --brand: #7c9cff;
+      --brand-2: #60e6c5;
+      --accent: #ffd166;
+      --border: rgba(255,255,255,0.12);
+      --shadow: 0 20px 60px rgba(0,0,0,0.35);
+      --radius: 22px;
+      --max: 1160px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(circle at top left, rgba(124,156,255,0.25), transparent 35%),
+        radial-gradient(circle at top right, rgba(96,230,197,0.18), transparent 30%),
+        linear-gradient(180deg, #0b1020 0%, #0d1328 100%);
+      min-height: 100vh;
+    }
+    a { color: inherit; text-decoration: none; }
+    .wrap { width: min(var(--max), calc(100% - 32px)); margin: 0 auto; }
+    .nav {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 22px 0;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; letter-spacing: 0.2px; }
+    .logo {
+      width: 40px; height: 40px; border-radius: 14px;
+      background: linear-gradient(135deg, var(--brand), var(--brand-2));
+      box-shadow: 0 10px 30px rgba(124,156,255,0.35);
+      display: grid; place-items: center; color: #0b1020; font-weight: 900;
+    }
+    .navlinks { display: flex; gap: 18px; color: var(--muted); font-size: 14px; }
+    .hero {
+      display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 28px; align-items: center;
+      padding: 36px 0 54px;
+    }
+    .eyebrow {
+      display: inline-flex; gap: 10px; align-items: center;
+      padding: 8px 14px; border: 1px solid var(--border); border-radius: 999px;
+      background: var(--panel-2); color: var(--muted); font-size: 13px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      font-size: clamp(40px, 7vw, 72px);
+      line-height: 0.98; margin: 0 0 18px; letter-spacing: -2px;
+    }
+    .gradient { background: linear-gradient(135deg, #ffffff, #9eb7ff 55%, #6df0d3 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .lead {
+      font-size: clamp(17px, 2vw, 20px);
+      line-height: 1.7; color: var(--muted); max-width: 650px; margin: 0 0 28px;
+    }
+    .cta { display: flex; gap: 14px; flex-wrap: wrap; }
+    .btn {
+      padding: 14px 18px; border-radius: 14px; font-weight: 700; border: 1px solid var(--border);
+      transition: transform 0.18s ease, opacity 0.18s ease, background 0.18s ease;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .btn:hover { transform: translateY(-2px); }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--brand), var(--brand-2)); color: #09111d; border: none;
+      box-shadow: 0 16px 40px rgba(124,156,255,0.25);
+    }
+    .btn-secondary { background: var(--panel); color: var(--text); }
+    .hero-card {
+      background: linear-gradient(180deg, rgba(255,255,255,0.12), rgba(255,255,255,0.06));
+      border: 1px solid var(--border); border-radius: 30px; box-shadow: var(--shadow);
+      padding: 22px;
+    }
+    .dashboard {
+      display: grid; gap: 14px;
+    }
+    .statgrid {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;
+    }
+    .stat, .card {
+      background: rgba(8, 14, 29, 0.72);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 20px; padding: 16px;
+    }
+    .stat b { display: block; font-size: 24px; margin-bottom: 4px; }
+    .small { font-size: 13px; color: var(--muted); }
+    .lesson {
+      display: flex; justify-content: space-between; gap: 14px; align-items: center;
+      padding: 14px 0; border-bottom: 1px solid rgba(255,255,255,0.08);
+    }
+    .lesson:last-child { border-bottom: none; padding-bottom: 0; }
+    .pill {
+      padding: 7px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      background: rgba(96,230,197,0.12); color: var(--brand-2); border: 1px solid rgba(96,230,197,0.18);
+    }
+    section { padding: 54px 0; }
+    .section-title { font-size: clamp(28px, 4vw, 44px); margin: 0 0 12px; letter-spacing: -1px; }
+    .section-copy { color: var(--muted); font-size: 17px; line-height: 1.7; max-width: 760px; margin: 0 0 28px; }
+    .grid-3 {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px;
+    }
+    .feature {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      box-shadow: var(--shadow);
+    }
+    .feature h3 { margin: 0 0 10px; font-size: 21px; }
+    .feature p { margin: 0; color: var(--muted); line-height: 1.7; }
+    .feature .icon {
+      width: 46px; height: 46px; border-radius: 16px; display: grid; place-items: center;
+      background: rgba(124,156,255,0.15); margin-bottom: 14px; font-size: 20px;
+    }
+    .steps {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px;
+    }
+    .step-num {
+      font-size: 13px; color: var(--accent); font-weight: 800; letter-spacing: 0.12em; text-transform: uppercase;
+      margin-bottom: 10px;
+    }
+    .testimonial {
+      background: linear-gradient(180deg, rgba(255,255,255,0.10), rgba(255,255,255,0.06));
+      border: 1px solid var(--border); border-radius: 28px; padding: 28px;
+      box-shadow: var(--shadow);
+    }
+    .quote { font-size: 24px; line-height: 1.5; margin: 0 0 18px; }
+    .cta-panel {
+      background: linear-gradient(135deg, rgba(124,156,255,0.20), rgba(96,230,197,0.15));
+      border: 1px solid var(--border); border-radius: 30px; padding: 30px;
+      display: flex; justify-content: space-between; align-items: center; gap: 18px; flex-wrap: wrap;
+      box-shadow: var(--shadow);
+    }
+    footer { padding: 26px 0 40px; color: var(--muted); font-size: 14px; }
+    @media (max-width: 960px) {
+      .hero { grid-template-columns: 1fr; }
+      .grid-3, .steps, .statgrid { grid-template-columns: 1fr; }
+      .navlinks { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav class="nav">
+      <div class="brand">
+        <div class="logo">T</div>
+        <div>TeachFlow</div>
+      </div>
+      <div class="navlinks">
+        <a href="#features">Features</a>
+        <a href="#how">How it works</a>
+        <a href="#testimonials">Testimonials</a>
+        <a href="#launch">Launch</a>
+      </div>
+    </nav>
+
+    <section class="hero">
+      <div>
+        <div class="eyebrow">✨ Built for modern teachers who want less chaos and more engagement</div>
+        <h1>Teach smarter.<br><span class="gradient">Engage deeper.</span></h1>
+        <p class="lead">
+          TeachFlow is a teaching app designed to help educators organise lessons, track student progress,
+          share assignments, and create a more engaging classroom experience without drowning in admin.
+        </p>
+        <div class="cta">
+          <a class="btn btn-primary" href="#launch">Get early access</a>
+          <a class="btn btn-secondary" href="#features">See features</a>
+        </div>
+      </div>
+      <div class="hero-card">
+        <div class="dashboard">
+          <div class="statgrid">
+            <div class="stat"><b>92%</b><span class="small">student task completion</span></div>
+            <div class="stat"><b>4.8★</b><span class="small">teacher satisfaction</span></div>
+            <div class="stat"><b>3 hrs</b><span class="small">saved weekly on admin</span></div>
+          </div>
+          <div class="card">
+            <div class="small" style="margin-bottom:10px;">Today’s lesson flow</div>
+            <div class="lesson"><div><strong>Intro to Graphs</strong><div class="small">Interactive quiz + guided notes</div></div><span class="pill">Live</span></div>
+            <div class="lesson"><div><strong>Assignment Check-in</strong><div class="small">Auto reminders + quick feedback</div></div><span class="pill">Due 5 PM</span></div>
+            <div class="lesson"><div><strong>Progress Snapshot</strong><div class="small">See who is stuck before class ends</div></div><span class="pill">Insights</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <section id="features">
+    <div class="wrap">
+      <h2 class="section-title">Everything you need to run a better classroom</h2>
+      <p class="section-copy">
+        From lesson planning to student engagement and analytics, TeachFlow helps teachers stay organised,
+        responsive, and more connected to how students are actually doing.
+      </p>
+      <div class="grid-3">
+        <div class="feature">
+          <div class="icon">📚</div>
+          <h3>Lesson planning</h3>
+          <p>Build structured lessons, save reusable plans, and keep all your teaching materials in one place.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">✅</div>
+          <h3>Assignments & feedback</h3>
+          <p>Create tasks, track submissions, and give clear feedback without messy spreadsheet juggling.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">📈</div>
+          <h3>Progress tracking</h3>
+          <p>Spot disengagement early and understand which students need help before they quietly fall behind.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">💬</div>
+          <h3>Student engagement</h3>
+          <p>Use quick polls, discussion prompts, and interactive checkpoints to keep lessons alive.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">🧠</div>
+          <h3>Smart insights</h3>
+          <p>Get practical insights on participation, completion, and learning gaps without drowning in dashboards.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">🌍</div>
+          <h3>Anywhere access</h3>
+          <p>Works smoothly across devices so teachers and students can stay in sync inside or outside the classroom.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap">
+      <h2 class="section-title">How it works</h2>
+      <p class="section-copy">
+        TeachFlow keeps the workflow simple: plan, teach, measure, improve.
+      </p>
+      <div class="steps">
+        <div class="feature">
+          <div class="step-num">Step 01</div>
+          <h3>Plan lessons</h3>
+          <p>Create weekly lesson flows, upload teaching material, and set goals for each class session.</p>
+        </div>
+        <div class="feature">
+          <div class="step-num">Step 02</div>
+          <h3>Run interactive classes</h3>
+          <p>Keep students involved through checkpoints, polls, quick tasks, and clearer class pacing.</p>
+        </div>
+        <div class="feature">
+          <div class="step-num">Step 03</div>
+          <h3>Track what matters</h3>
+          <p>See progress, submission trends, and engagement signals so you know what to improve next.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="testimonials">
+    <div class="wrap">
+      <div class="testimonial">
+        <p class="quote">“TeachFlow gave me a clearer picture of who was engaged, who was struggling, and how to respond before students disappeared into silence.”</p>
+        <div class="small">— A university lecturer, beta feedback</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="launch">
+    <div class="wrap">
+      <div class="cta-panel">
+        <div>
+          <h2 class="section-title" style="margin-bottom:8px;">Ready to make teaching feel lighter?</h2>
+          <p class="section-copy" style="margin:0; max-width:640px;">
+            Launch a cleaner teaching workflow, improve student engagement, and spend more time actually teaching.
+          </p>
+        </div>
+        <a class="btn btn-primary" href="mailto:hello@teachflow.app?subject=TeachFlow%20Early%20Access">Request access</a>
+      </div>
+    </div>
+  </section>
+
+  <div class="wrap">
+    <footer>
+      TeachFlow — teaching app landing page demo. Built for fast deployment.
+    </footer>
+  </div>
+</body>
+</html>
