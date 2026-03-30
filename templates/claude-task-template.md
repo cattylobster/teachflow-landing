@@ -33,7 +33,7 @@ at ambiguous decision points without over-asking. Skip if genuinely obvious.]
 
 ## Working Directory
 
-```
+```text
 [ABSOLUTE PATH — e.g., /home/shahjalal/.openclaw/workspace]
 ```
 
@@ -43,7 +43,7 @@ at ambiguous decision points without over-asking. Skip if genuinely obvious.]
 
 Read these before making any changes:
 
-```
+```text
 [file1.py — description of what's in it and why it matters]
 [file2.py — description]
 [tests/test_file1.py — existing tests to not break]
@@ -95,7 +95,7 @@ Do not skip verification. Self-reported success without a check is not success.
 
 When done, respond with:
 
-```
+```text
 STATUS: [DONE | BLOCKED | PARTIAL]
 
 CHANGES MADE:
@@ -109,9 +109,23 @@ NOTES:
 ```
 
 If BLOCKED or PARTIAL, include:
-```
+
+```text
 BLOCKED ON: [specific thing needed to proceed]
 ```
+
+---
+
+## Notify Loop (for long-running background Claude tasks)
+
+When the task is completely finished and verified, run this exact command so OpenClaw is notified immediately:
+
+```bash
+openclaw system event --text "Claude finished: [brief summary]" --mode now
+```
+
+Replace `[brief summary]` with a short concrete completion summary.
+If that command fails, say so explicitly in your final output.
 
 ---
 
