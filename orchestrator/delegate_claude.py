@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
-delegate_claude.py — Engineering-tier Claude Code delegation helper.
+delegate_claude.py — Engineering-tier Claude Code execution transport.
 
-Generates a structured Claude task spec from an engineering handoff JSON,
-and optionally launches Claude Code non-interactively via --launch.
+Accepts a pre-generated prompt (built by the orchestrator via build_prompt.py)
+and handles: validation, launching Claude, logging, and writing reply artifacts.
+
+Prompt generation is NOT the responsibility of this module.
+The orchestrator (route_task.py) owns prompt construction via build_prompt.generate_claude_prompt().
 
 Usage:
     # Generate prompt artifact only (always safe, no launch):
@@ -38,161 +41,6 @@ WORKSPACE = Path(__file__).parent.parent
 HANDOFFS_DIR = WORKSPACE / "shared" / "handoffs"
 TASK_LOG = WORKSPACE / "orchestrator" / "task-log.jsonl"
 
-# Persona → role description mapping (mirrors claude-task-template.md language)
-PERSONA_ROLES = {
-    "code-reviewer": "a Python engineer focused on code quality, correctness, and minimal change",
-    "test-writer": "a Python engineer focused on testing, verification, and coverage",
-    "prompt-engineer": "a prompt engineer focused on structured delegation and spec clarity",
-    "research-synthesizer": "a software engineer focused on clean implementation",
-    "news-analyst": "a software engineer focused on clean implementation",
-}
-DEFAULT_ROLE = "a software engineer focused on correctness and minimal change"
-
-
-# ---------------------------------------------------------------------------
-# Prompt generation
-# ---------------------------------------------------------------------------
-
-def generate_claude_prompt(handoff: dict) -> str:
-    """
-    Build a structured Claude task spec from a handoff dict.
-    Follows the claude-task-template.md format used across this workspace.
-    """
-    task = handoff.get("task", "(no task description)")
-    handoff_id = handoff.get("id", "unknown")
-    persona = handoff.get("persona")
-    context_files = handoff.get("context_files", [])
-    constraints = handoff.get("constraints", [])
-
-    role = PERSONA_ROLES.get(persona, DEFAULT_ROLE)
-
-    lines = [
-        f"# Claude Task: {handoff_id}",
-        "",
-        "## Role",
-        "",
-        f"You are {role}.",
-        f"You are working in {WORKSPACE}.",
-        "You optimize for correctness over cleverness. Do not invent adjacent improvements.",
-        "",
-        "## Objective",
-        "",
-        task,
-        "",
-        "Do not interpret beyond this. If you see something improvable but out of scope,",
-        "note it in your output but do not implement it.",
-        "",
-        "## Why It Matters",
-        "",
-        "This task was classified as engineering-tier by the OpenClaw orchestrator",
-        "and delegated to Claude Code for implementation.",
-        "",
-        "## Working Directory",
-        "",
-        f"```text",
-        str(WORKSPACE),
-        "```",
-        "",
-    ]
-
-    if context_files:
-        lines += [
-            "## Relevant Files",
-            "",
-            "Read these before making any changes:",
-            "",
-            "```text",
-        ]
-        for cf in context_files:
-            lines.append(cf)
-        lines += ["```", ""]
-        lines.append("Do not modify files not listed here unless explicitly required by the task.")
-        lines.append("")
-
-    hard_constraints = list(constraints) or [
-        "Do not read root MEMORY.md",
-        "Use only context files listed in this handoff",
-    ]
-    hard_constraints += [
-        "Do not touch cron schedules or reminder logic",
-        "Do not add new dependencies without noting them in your output",
-    ]
-
-    lines += [
-        "## Constraints",
-        "",
-        "These are hard limits. Violating any of them is a failure regardless of other outcomes.",
-        "",
-    ]
-    for c in hard_constraints:
-        lines.append(f"- {c}")
-    lines.append("")
-
-    lines += [
-        "## Definition of Done",
-        "",
-        "The task is complete when ALL of the following are true:",
-        "",
-        "- [ ] Task completed as described in Objective",
-        "- [ ] All existing tests still pass",
-        "- [ ] New tests cover any new behavior",
-        "- [ ] Changes are committed with a descriptive message",
-        "",
-        "## Required Verification",
-        "",
-        "Before reporting completion, run:",
-        "",
-        "```bash",
-        "python -m pytest orchestrator/test_orchestrator.py -v",
-        "```",
-        "",
-        "Include the output in your response. Do not skip verification.",
-        "",
-        "## Notify Loop (mandatory for delegated/background Claude tasks)",
-        "",
-        "When the task is completely finished and verified, run this exact command so OpenClaw is notified immediately:",
-        "",
-        "```bash",
-        "openclaw system event --text \"Claude finished: [brief summary]\" --mode now",
-        "```",
-        "",
-        "Replace `[brief summary]` with a short concrete completion summary.",
-        "If that command fails, say so explicitly in your final output.",
-        "This notify step is part of the task contract, not optional.",
-        "",
-        "## Required Output Format",
-        "",
-        "When done, respond with:",
-        "",
-        "```text",
-        "STATUS: [DONE | BLOCKED | PARTIAL]",
-        "",
-        "CHANGES MADE:",
-        "- [file]: [what changed and why]",
-        "",
-        "VERIFICATION OUTPUT:",
-        "[paste command output here]",
-        "",
-        "NOTES:",
-        "[anything unusual, deferred, or worth flagging]",
-        "```",
-        "",
-        "## If Blocked",
-        "",
-        "1. Check the relevant files listed above before asking",
-        "2. If the blocker is a missing file or unclear spec, state exactly what is missing",
-        "3. Do not guess and proceed — surface the block explicitly",
-        "",
-        "## Notes / Additional Context",
-        "",
-        f"Handoff ID: {handoff_id}",
-        f"Routed at: {handoff.get('created_at', 'unknown')}",
-        f"Execution tier: {handoff.get('execution_tier', 'claude')}",
-        f"Persona: {persona or '(none)'}",
-    ]
-
-    return "\n".join(lines) + "\n"
-
 
 # ---------------------------------------------------------------------------
 # Artifact I/O
@@ -200,7 +48,7 @@ def generate_claude_prompt(handoff: dict) -> str:
 
 def write_prompt_artifact(handoff: dict, prompt: str, dry_run: bool) -> Path:
     """
-    Write the generated prompt to shared/handoffs/engineering/<id>.prompt.md.
+    Write the prompt to shared/handoffs/engineering/<id>.prompt.md.
     Returns the artifact path (even in dry-run, for logging purposes).
     """
     handoff_id = handoff.get("id", "unknown")
@@ -351,14 +199,27 @@ def launch_claude(prompt: str, handoff: dict, dry_run: bool) -> tuple[str, int]:
 # Main delegation entry point (importable)
 # ---------------------------------------------------------------------------
 
-def delegate(handoff: dict, launch: bool = False, dry_run: bool = False) -> dict:
+def delegate(
+    handoff: dict,
+    launch: bool = False,
+    dry_run: bool = False,
+    prompt: str | None = None,
+) -> dict:
     """
     Core delegation function — importable by route_task.py or other callers.
+
+    The caller (orchestrator/route_task.py) is responsible for generating the
+    prompt via build_prompt.generate_claude_prompt() and passing it here.
+    If prompt is not provided, this falls back to build_prompt for compatibility,
+    but the preferred architecture is for callers to pass prompt explicitly.
 
     Args:
         handoff:  Engineering handoff dict (must have to=engineering, tier=claude)
         launch:   If True, auto-launch `claude --print` (opt-in only)
         dry_run:  If True, print actions without writing files or launching
+        prompt:   Pre-generated prompt string from build_prompt.generate_claude_prompt().
+                  Callers should always provide this. Omitting it falls back to
+                  build_prompt for compatibility.
 
     Returns:
         Result dict with keys: prompt_artifact, reply_path (if launched),
@@ -373,8 +234,11 @@ def delegate(handoff: dict, launch: bool = False, dry_run: bool = False) -> dict
         print(f"[delegate_claude] SKIPPED: {guard_error}", file=sys.stderr)
         return result
 
-    # Always generate the prompt artifact
-    prompt = generate_claude_prompt(handoff)
+    # Resolve prompt — callers should pass this explicitly; fallback for compat
+    if prompt is None:
+        from build_prompt import generate_claude_prompt as _gen
+        prompt = _gen(handoff)
+
     prompt_path = write_prompt_artifact(handoff, prompt, dry_run)
     result["prompt_artifact"] = str(prompt_path)
 
@@ -421,8 +285,9 @@ def delegate(handoff: dict, launch: bool = False, dry_run: bool = False) -> dict
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Generate a Claude task spec from an engineering handoff JSON "
-            "and optionally auto-launch Claude Code."
+            "Execute a Claude Code session from an engineering handoff JSON. "
+            "The prompt is generated by build_prompt.generate_claude_prompt() "
+            "before launch — this module handles execution, logging, and artifacts only."
         )
     )
     parser.add_argument(
@@ -453,7 +318,11 @@ def main() -> None:
     with handoff_path.open(encoding="utf-8") as f:
         handoff = json.load(f)
 
-    result = delegate(handoff, launch=args.launch, dry_run=args.dry_run)
+    # Orchestrator owns prompt generation — build it here before delegating
+    from build_prompt import generate_claude_prompt
+    prompt = generate_claude_prompt(handoff)
+
+    result = delegate(handoff, launch=args.launch, dry_run=args.dry_run, prompt=prompt)
 
     print()
     print("Delegation result")

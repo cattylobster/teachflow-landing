@@ -8,7 +8,9 @@ Covers:
   - determine_execution_tier: model-tiering policy
   - is_auto_execute_safe: safe-execution gate
   - run_handoff: research executor against live news.db
-  - delegate_claude: engineering-tier Claude delegation helper
+  - build_prompt: orchestrator-owned persona-specific prompt generation
+  - prompt ownership: route_task generates prompts; delegate_claude executes them
+  - delegate_claude: engineering-tier execution transport (no prompt generation)
 """
 
 import json
@@ -37,9 +39,9 @@ from run_handoff import (
     query_news_articles,
     query_news_clusters,
 )
+from build_prompt import generate_claude_prompt, PERSONA_ROLES
 from delegate_claude import (
     delegate,
-    generate_claude_prompt,
     validate_handoff,
     write_prompt_artifact,
     write_reply_artifact,
@@ -390,11 +392,210 @@ class TestRunHandoffIntegration(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# build_prompt: orchestrator-owned prompt generation
+# ---------------------------------------------------------------------------
+
+class TestBuildPrompt(unittest.TestCase):
+    """Tests for build_prompt.py — persona-specific, task-framed prompt generation."""
+
+    def _make_handoff(self, **overrides) -> dict:
+        base = {
+            "id": "bp-test-001",
+            "from": "main",
+            "to": "engineering",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "status": "pending",
+            "task": "Refactor the scraper module",
+            "execution_tier": "claude",
+            "context_files": ["shared/context/BASE-SOUL.md"],
+            "reply_to": "shared/handoffs/main/",
+            "constraints": ["Do not read root MEMORY.md"],
+        }
+        base.update(overrides)
+        return base
+
+    def test_prompt_is_string_with_content(self):
+        prompt = generate_claude_prompt(self._make_handoff())
+        self.assertIsInstance(prompt, str)
+        self.assertGreater(len(prompt), 200)
+
+    def test_prompt_contains_task(self):
+        prompt = generate_claude_prompt(self._make_handoff(task="Add type hints to scraper"))
+        self.assertIn("Add type hints to scraper", prompt)
+
+    def test_prompt_contains_handoff_id(self):
+        prompt = generate_claude_prompt(self._make_handoff(id="bp-test-xyz"))
+        self.assertIn("bp-test-xyz", prompt)
+
+    def test_prompt_contains_working_directory(self):
+        from build_prompt import WORKSPACE
+        prompt = generate_claude_prompt(self._make_handoff())
+        self.assertIn(str(WORKSPACE), prompt)
+
+    def test_prompt_persona_shapes_role(self):
+        for persona, expected_fragment in [
+            ("code-reviewer", "code quality"),
+            ("test-writer", "testing"),
+            ("prompt-engineer", "prompt engineer"),
+        ]:
+            prompt = generate_claude_prompt(self._make_handoff(persona=persona))
+            self.assertIn(expected_fragment, prompt,
+                          f"Persona '{persona}' role not reflected in prompt")
+
+    def test_prompt_default_role_when_no_persona(self):
+        prompt = generate_claude_prompt(self._make_handoff(persona=None))
+        self.assertIn("correctness", prompt)
+
+    def test_prompt_unknown_persona_uses_default_role(self):
+        prompt = generate_claude_prompt(self._make_handoff(persona="nonexistent-persona"))
+        self.assertIn("correctness", prompt)
+
+    def test_prompt_contains_constraints(self):
+        prompt = generate_claude_prompt(self._make_handoff(
+            constraints=["Do not touch cron", "No new deps"]
+        ))
+        self.assertIn("Do not touch cron", prompt)
+        self.assertIn("No new deps", prompt)
+
+    def test_prompt_contains_context_files(self):
+        prompt = generate_claude_prompt(self._make_handoff(
+            context_files=["foo.py", "bar/baz.py"]
+        ))
+        self.assertIn("foo.py", prompt)
+        self.assertIn("bar/baz.py", prompt)
+
+    def test_prompt_includes_output_format(self):
+        prompt = generate_claude_prompt(self._make_handoff())
+        self.assertIn("STATUS:", prompt)
+        self.assertIn("CHANGES MADE:", prompt)
+        self.assertIn("VERIFICATION OUTPUT:", prompt)
+
+    def test_prompt_includes_notify_hook(self):
+        """Notify command must be present — it is mandatory in every delegated prompt."""
+        prompt = generate_claude_prompt(self._make_handoff())
+        self.assertIn("openclaw system event", prompt)
+        self.assertIn("--mode now", prompt)
+        self.assertIn("Claude finished", prompt)
+
+    def test_prompt_notify_is_not_optional(self):
+        """Verify the prompt explicitly marks the notify step as non-optional."""
+        prompt = generate_claude_prompt(self._make_handoff())
+        self.assertIn("not optional", prompt)
+
+    def test_all_persona_roles_covered(self):
+        """Every persona in PERSONA_ROLES should produce a non-default role line."""
+        from build_prompt import DEFAULT_ROLE
+        for persona in PERSONA_ROLES:
+            prompt = generate_claude_prompt(self._make_handoff(persona=persona))
+            self.assertNotIn(DEFAULT_ROLE, prompt,
+                             f"Persona '{persona}' fell through to DEFAULT_ROLE")
+
+
+# ---------------------------------------------------------------------------
+# Prompt ownership: orchestrator generates prompt before delegate() is called
+# ---------------------------------------------------------------------------
+
+class TestPromptOwnership(unittest.TestCase):
+    """
+    Verifies the architectural invariant: route_task generates the prompt via
+    build_prompt before calling delegate_claude.delegate(). The delegate()
+    function accepts and uses a caller-supplied prompt rather than generating
+    its own.
+    """
+
+    def _make_eng_handoff(self, **overrides) -> dict:
+        base = {
+            "id": "ownership-test-001",
+            "from": "main",
+            "to": "engineering",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "status": "pending",
+            "task": "Add type hints to scraper",
+            "execution_tier": "claude",
+            "context_files": ["shared/context/BASE-SOUL.md"],
+            "reply_to": "shared/handoffs/main/",
+            "constraints": ["Do not read root MEMORY.md"],
+            "persona": "test-writer",
+        }
+        base.update(overrides)
+        return base
+
+    def test_delegate_accepts_caller_supplied_prompt(self):
+        """delegate() must use the prompt passed by the caller, not generate its own."""
+        handoff = self._make_eng_handoff(id="ownership-caller-prompt-001")
+        sentinel = "SENTINEL_TASK_DESCRIPTION_XYZ"
+        custom_prompt = f"# Custom\n\n{sentinel}\n\nopenclaw system event --text \"Claude finished: x\" --mode now\n"
+
+        result = delegate(handoff, launch=False, dry_run=False, prompt=custom_prompt)
+        artifact_path = Path(result["prompt_artifact"])
+        try:
+            self.assertTrue(artifact_path.exists())
+            content = artifact_path.read_text()
+            self.assertIn(sentinel, content,
+                          "delegate() did not use the caller-supplied prompt")
+        finally:
+            if artifact_path.exists():
+                artifact_path.unlink()
+
+    def test_delegate_fallback_generates_valid_prompt(self):
+        """When no prompt is passed, delegate() falls back to build_prompt (compat path)."""
+        handoff = self._make_eng_handoff(id="ownership-fallback-001")
+        result = delegate(handoff, launch=False, dry_run=False)
+        artifact_path = Path(result["prompt_artifact"])
+        try:
+            self.assertTrue(artifact_path.exists())
+            content = artifact_path.read_text()
+            self.assertIn("Add type hints to scraper", content)
+            self.assertIn("openclaw system event", content)
+        finally:
+            if artifact_path.exists():
+                artifact_path.unlink()
+
+    def test_prompt_generated_before_delegate_in_route_task(self):
+        """
+        Smoke test: route_task.py --delegate --dry-run must generate a prompt artifact
+        path without launching Claude. Verifies the orchestrator-owns-prompt flow
+        end-to-end (dry-run so no subprocess is spawned).
+        """
+        import subprocess as _sp
+        result = _sp.run(
+            [sys.executable, "orchestrator/route_task.py",
+             "refactor the scraper module", "--delegate", "--dry-run"],
+            capture_output=True, text=True,
+            cwd=WORKSPACE,
+        )
+        combined = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, f"route_task exited non-zero:\n{combined}")
+        self.assertIn("prompt_artifact", combined,
+                      "Expected prompt_artifact in route_task --delegate --dry-run output")
+        self.assertIn("dry-run", combined.lower(),
+                      "Expected dry-run confirmation in output")
+
+    def test_prompt_artifact_contains_notify_hook(self):
+        """
+        Verify that a prompt artifact written by the full orchestrator→delegate
+        pipeline contains the mandatory notify hook.
+        """
+        handoff = self._make_eng_handoff(id="ownership-notify-001")
+        prompt = generate_claude_prompt(handoff)
+        result = delegate(handoff, launch=False, dry_run=False, prompt=prompt)
+        artifact_path = Path(result["prompt_artifact"])
+        try:
+            self.assertTrue(artifact_path.exists())
+            content = artifact_path.read_text()
+            self.assertIn("openclaw system event", content)
+            self.assertIn("--mode now", content)
+        finally:
+            if artifact_path.exists():
+                artifact_path.unlink()
+
+
+# ---------------------------------------------------------------------------
 # delegate_claude: engineering-tier Claude delegation
 # ---------------------------------------------------------------------------
 
 class TestDelegateClaude(unittest.TestCase):
-    """Tests for delegate_claude.py — prompt generation, validation, delegation."""
+    """Tests for delegate_claude.py — execution transport, validation, artifact I/O."""
 
     def _make_eng_handoff(self, **overrides) -> dict:
         base = {

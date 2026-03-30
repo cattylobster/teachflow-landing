@@ -391,10 +391,10 @@ def main() -> None:
     # Engineering delegation (opt-in via --delegate)
     if args.delegate and domain == "engineering" and tier == "claude":
         from delegate_claude import delegate as _delegate  # local import; keeps module optional
+        from build_prompt import generate_claude_prompt as _gen_prompt  # orchestrator owns prompt generation
 
         if args.dry_run:
             # Build a minimal handoff dict for dry-run (no file was written)
-            import json as _json2
             _dry_handoff = {
                 "id": handoff_id,
                 "from": "main",
@@ -411,9 +411,11 @@ def main() -> None:
                     "Use only context files listed in this handoff",
                 ],
             }
-            delegation_result = _delegate(_dry_handoff, launch=args.launch, dry_run=True)
+            _prompt = _gen_prompt(_dry_handoff)
+            delegation_result = _delegate(_dry_handoff, launch=args.launch, dry_run=True, prompt=_prompt)
         else:
-            delegation_result = _delegate(handoff_data, launch=args.launch, dry_run=False)
+            _prompt = _gen_prompt(handoff_data)
+            delegation_result = _delegate(handoff_data, launch=args.launch, dry_run=False, prompt=_prompt)
 
         print()
         print("Delegation")
