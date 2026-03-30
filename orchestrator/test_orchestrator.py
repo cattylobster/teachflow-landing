@@ -8,6 +8,7 @@ Covers:
   - determine_execution_tier: model-tiering policy
   - is_auto_execute_safe: safe-execution gate
   - run_handoff: research executor against live news.db
+  - delegate_claude: engineering-tier Claude delegation helper
 """
 
 import json
@@ -16,6 +17,8 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
 
 # Make orchestrator importable from workspace root
 WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -33,6 +36,13 @@ from run_handoff import (
     load_context_files,
     query_news_articles,
     query_news_clusters,
+)
+from delegate_claude import (
+    delegate,
+    generate_claude_prompt,
+    validate_handoff,
+    write_prompt_artifact,
+    write_reply_artifact,
 )
 
 
@@ -377,6 +387,243 @@ class TestRunHandoffIntegration(unittest.TestCase):
         for note in reply.get("context_loaded", []):
             self.assertNotIn("MEMORY.md", note.upper().replace("SKIPPED ", "").split(":")[0],
                              "Root MEMORY.md must never appear in loaded context")
+
+
+# ---------------------------------------------------------------------------
+# delegate_claude: engineering-tier Claude delegation
+# ---------------------------------------------------------------------------
+
+class TestDelegateClaude(unittest.TestCase):
+    """Tests for delegate_claude.py — prompt generation, validation, delegation."""
+
+    def _make_eng_handoff(self, **overrides) -> dict:
+        base = {
+            "id": "engineering-test-001",
+            "from": "main",
+            "to": "engineering",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "status": "pending",
+            "task": "Refactor the news processor module and add unit tests",
+            "execution_tier": "claude",
+            "auto_execute_safe": False,
+            "routing_rationale": "coding/implementation task — requires Claude Code",
+            "context_files": [
+                "shared/context/BASE-SOUL.md",
+                "shared/context/BASE-AGENTS.md",
+                "shared/context/INFRASTRUCTURE-RULES.md",
+            ],
+            "reply_to": "shared/handoffs/main/",
+            "constraints": [
+                "Do not read root MEMORY.md",
+                "Use only context files listed in this handoff",
+            ],
+            "persona": "test-writer",
+        }
+        base.update(overrides)
+        return base
+
+    # --- validate_handoff ---
+
+    def test_validate_accepts_engineering_claude(self):
+        handoff = self._make_eng_handoff()
+        self.assertIsNone(validate_handoff(handoff))
+
+    def test_validate_rejects_wrong_domain(self):
+        handoff = self._make_eng_handoff(to="research")
+        error = validate_handoff(handoff)
+        self.assertIsNotNone(error)
+        self.assertIn("research", error)
+
+    def test_validate_rejects_wrong_tier(self):
+        handoff = self._make_eng_handoff(execution_tier="route-only")
+        error = validate_handoff(handoff)
+        self.assertIsNotNone(error)
+        self.assertIn("route-only", error)
+
+    def test_validate_rejects_ops_domain(self):
+        handoff = self._make_eng_handoff(to="ops", execution_tier="route-only")
+        error = validate_handoff(handoff)
+        self.assertIsNotNone(error)
+
+    # --- generate_claude_prompt ---
+
+    def test_prompt_contains_task(self):
+        handoff = self._make_eng_handoff(task="Add unit tests to scraper module")
+        prompt = generate_claude_prompt(handoff)
+        self.assertIn("Add unit tests to scraper module", prompt)
+
+    def test_prompt_contains_handoff_id(self):
+        handoff = self._make_eng_handoff(id="engineering-test-xyz")
+        prompt = generate_claude_prompt(handoff)
+        self.assertIn("engineering-test-xyz", prompt)
+
+    def test_prompt_contains_working_directory(self):
+        handoff = self._make_eng_handoff()
+        prompt = generate_claude_prompt(handoff)
+        self.assertIn(str(WORKSPACE), prompt)
+
+    def test_prompt_contains_constraints(self):
+        handoff = self._make_eng_handoff(constraints=["Do not touch cron", "No new deps"])
+        prompt = generate_claude_prompt(handoff)
+        self.assertIn("Do not touch cron", prompt)
+        self.assertIn("No new deps", prompt)
+
+    def test_prompt_contains_context_files(self):
+        handoff = self._make_eng_handoff(context_files=["foo.py", "bar.py"])
+        prompt = generate_claude_prompt(handoff)
+        self.assertIn("foo.py", prompt)
+        self.assertIn("bar.py", prompt)
+
+    def test_prompt_uses_persona_role(self):
+        handoff = self._make_eng_handoff(persona="code-reviewer")
+        prompt = generate_claude_prompt(handoff)
+        self.assertIn("code quality", prompt)
+
+    def test_prompt_includes_output_format(self):
+        handoff = self._make_eng_handoff()
+        prompt = generate_claude_prompt(handoff)
+        self.assertIn("STATUS:", prompt)
+        self.assertIn("CHANGES MADE:", prompt)
+        self.assertIn("VERIFICATION OUTPUT:", prompt)
+
+    def test_prompt_is_string(self):
+        handoff = self._make_eng_handoff()
+        prompt = generate_claude_prompt(handoff)
+        self.assertIsInstance(prompt, str)
+        self.assertGreater(len(prompt), 200)
+
+    # --- write_prompt_artifact ---
+
+    def test_write_prompt_artifact_creates_file(self):
+        handoff = self._make_eng_handoff(id="engineering-write-test-001")
+        prompt = generate_claude_prompt(handoff)
+        artifact_path = write_prompt_artifact(handoff, prompt, dry_run=False)
+        try:
+            self.assertTrue(artifact_path.exists(), f"Artifact not found: {artifact_path}")
+            content = artifact_path.read_text()
+            self.assertIn("engineering-write-test-001", content)
+        finally:
+            if artifact_path.exists():
+                artifact_path.unlink()
+
+    def test_write_prompt_artifact_dry_run_does_not_write(self):
+        handoff = self._make_eng_handoff(id="engineering-dryrun-nowrite-001")
+        prompt = generate_claude_prompt(handoff)
+        artifact_path = write_prompt_artifact(handoff, prompt, dry_run=True)
+        # Should return the path but not create the file
+        self.assertFalse(artifact_path.exists(), "dry-run must not write the file")
+
+    # --- write_reply_artifact ---
+
+    def test_write_reply_artifact_dry_run_does_not_write(self):
+        handoff = self._make_eng_handoff(id="engineering-reply-dryrun-001")
+        reply_path = write_reply_artifact(handoff, "output text", 0, dry_run=True)
+        self.assertFalse(reply_path.exists(), "dry-run must not write the reply file")
+
+    def test_write_reply_artifact_creates_valid_json(self):
+        handoff = self._make_eng_handoff(id="engineering-reply-write-001")
+        reply_path = write_reply_artifact(handoff, "Claude output here", 0, dry_run=False)
+        try:
+            self.assertTrue(reply_path.exists())
+            with reply_path.open() as f:
+                data = json.load(f)
+            self.assertEqual(data["in_reply_to"], "engineering-reply-write-001")
+            self.assertEqual(data["from"], "engineering")
+            self.assertEqual(data["to"], "main")
+            self.assertEqual(data["status"], "done")
+        finally:
+            if reply_path.exists():
+                reply_path.unlink()
+
+    def test_write_reply_artifact_error_status_on_nonzero(self):
+        handoff = self._make_eng_handoff(id="engineering-reply-error-001")
+        reply_path = write_reply_artifact(handoff, "", 1, dry_run=False)
+        try:
+            data = json.loads(reply_path.read_text())
+            self.assertEqual(data["status"], "error")
+        finally:
+            if reply_path.exists():
+                reply_path.unlink()
+
+    # --- delegate() integration (dry-run, no subprocess) ---
+
+    def test_delegate_dry_run_returns_result(self):
+        handoff = self._make_eng_handoff(id="engineering-delegate-dryrun-001")
+        result = delegate(handoff, launch=False, dry_run=True)
+        self.assertIn("prompt_artifact", result)
+        self.assertFalse(result.get("launched", False))
+
+    def test_delegate_dry_run_does_not_write_files(self):
+        handoff = self._make_eng_handoff(id="engineering-delegate-nofiles-001")
+        result = delegate(handoff, launch=False, dry_run=True)
+        artifact_path = Path(result["prompt_artifact"])
+        self.assertFalse(artifact_path.exists(), "dry-run must not write prompt artifact")
+
+    def test_delegate_rejects_non_engineering(self):
+        handoff = self._make_eng_handoff(to="ops", execution_tier="route-only")
+        result = delegate(handoff, launch=False, dry_run=True)
+        self.assertIn("error", result)
+
+    def test_delegate_prompt_artifact_written_normally(self):
+        handoff = self._make_eng_handoff(id="engineering-delegate-artifact-001")
+        result = delegate(handoff, launch=False, dry_run=False)
+        artifact_path = Path(result["prompt_artifact"])
+        try:
+            self.assertTrue(artifact_path.exists())
+            content = artifact_path.read_text()
+            self.assertIn("engineering-delegate-artifact-001", content)
+        finally:
+            if artifact_path.exists():
+                artifact_path.unlink()
+
+    def test_delegate_launch_dry_run_sets_launched_true(self):
+        handoff = self._make_eng_handoff(id="engineering-delegate-launch-dryrun-001")
+        result = delegate(handoff, launch=True, dry_run=True)
+        self.assertTrue(result.get("launched", False))
+        self.assertEqual(result.get("returncode"), 0)
+
+    def test_delegate_launch_subprocess_mocked(self):
+        """Verify delegate calls subprocess.run when launch=True and dry_run=False."""
+        handoff = self._make_eng_handoff(id="engineering-delegate-mock-001")
+
+        mock_result = type("R", (), {"stdout": "STATUS: DONE\n", "returncode": 0, "stderr": ""})()
+        with patch("delegate_claude.subprocess.run", return_value=mock_result) as mock_run:
+            result = delegate(handoff, launch=True, dry_run=False)
+
+        self.assertTrue(mock_run.called)
+        called_cmd = mock_run.call_args[0][0]
+        self.assertEqual(called_cmd, ["claude", "--print"])
+        self.assertEqual(result["returncode"], 0)
+        self.assertTrue(result.get("launched"))
+
+        # Cleanup artifacts
+        for key in ("prompt_artifact", "reply_path"):
+            p = Path(result.get(key, ""))
+            if p.exists():
+                p.unlink()
+
+    def test_delegate_logs_to_task_log(self):
+        """Verify delegate appends an event to task-log.jsonl."""
+        log_path = Path(WORKSPACE) / "orchestrator" / "task-log.jsonl"
+        handoff = self._make_eng_handoff(id="engineering-delegate-log-001")
+
+        before_size = log_path.stat().st_size if log_path.exists() else 0
+        result = delegate(handoff, launch=False, dry_run=False)
+        after_size = log_path.stat().st_size if log_path.exists() else 0
+
+        self.assertGreater(after_size, before_size, "task-log.jsonl should grow after delegation")
+
+        # Verify the last entry is our delegation event
+        with log_path.open() as f:
+            lines = f.read().strip().splitlines()
+        last_entry = json.loads(lines[-1])
+        self.assertEqual(last_entry["event"], "claude_delegation")
+        self.assertEqual(last_entry["handoff_id"], "engineering-delegate-log-001")
+
+        # Cleanup
+        artifact_path = Path(result.get("prompt_artifact", ""))
+        if artifact_path.exists():
+            artifact_path.unlink()
 
 
 if __name__ == "__main__":

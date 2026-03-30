@@ -27,6 +27,8 @@ Usage:
     python orchestrator/route_task.py "extract topic tags from headlines" --dry-run
     python orchestrator/route_task.py "refactor the news processor" --dry-run
     python orchestrator/route_task.py "remind me to check deadlines" --dry-run
+    python orchestrator/route_task.py "fix bug in route_task" --delegate
+    python orchestrator/route_task.py "refactor module" --delegate --launch
 """
 
 import argparse
@@ -328,6 +330,16 @@ def main() -> None:
     parser.add_argument("--force-domain", help="Override domain classification")
     parser.add_argument("--force-persona", help="Override persona selection")
     parser.add_argument("--force-tier", help="Override execution tier")
+    parser.add_argument(
+        "--delegate",
+        action="store_true",
+        help="For engineering-tier tasks: generate Claude delegation prompt artifact",
+    )
+    parser.add_argument(
+        "--launch",
+        action="store_true",
+        help="With --delegate: also auto-launch `claude --print` (opt-in)",
+    )
     args = parser.parse_args()
 
     if not args.task:
@@ -345,10 +357,15 @@ def main() -> None:
     handoff_id = make_handoff_id(domain)
 
     handoff_path = None
+    handoff_data = None
     if domain != "direct" and not args.dry_run:
         handoff_path = write_handoff(
             domain, task, persona, handoff_id, tier, rationale, auto_safe
         )
+        # Re-load to pass the full dict to delegate_claude if needed
+        import json as _json
+        with open(handoff_path) as _f:
+            handoff_data = _json.load(_f)
 
     log_decision(
         handoff_id, domain, tier, persona, task, rationale,
@@ -370,6 +387,46 @@ def main() -> None:
         print("  action:        stays with main (no handoff written)")
     else:
         print("  action:        dry-run, no files written")
+
+    # Engineering delegation (opt-in via --delegate)
+    if args.delegate and domain == "engineering" and tier == "claude":
+        from delegate_claude import delegate as _delegate  # local import; keeps module optional
+
+        if args.dry_run:
+            # Build a minimal handoff dict for dry-run (no file was written)
+            import json as _json2
+            _dry_handoff = {
+                "id": handoff_id,
+                "from": "main",
+                "to": domain,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "status": "pending",
+                "task": task,
+                "execution_tier": tier,
+                "persona": persona,
+                "context_files": DEFAULT_CONTEXT.get(domain, []),
+                "reply_to": "shared/handoffs/main/",
+                "constraints": [
+                    "Do not read root MEMORY.md",
+                    "Use only context files listed in this handoff",
+                ],
+            }
+            delegation_result = _delegate(_dry_handoff, launch=args.launch, dry_run=True)
+        else:
+            delegation_result = _delegate(handoff_data, launch=args.launch, dry_run=False)
+
+        print()
+        print("Delegation")
+        print(f"  prompt_artifact: {delegation_result.get('prompt_artifact', '(not written)')}")
+        if delegation_result.get("launched"):
+            print(f"  launched:        True")
+            print(f"  returncode:      {delegation_result.get('returncode')}")
+        if delegation_result.get("reply_path"):
+            print(f"  reply_path:      {delegation_result.get('reply_path')}")
+        if delegation_result.get("error"):
+            print(f"  delegation_error:{delegation_result.get('error')}")
+    elif args.delegate and (domain != "engineering" or tier != "claude"):
+        print(f"  --delegate:      skipped (domain={domain}, tier={tier}; only for engineering/claude)")
 
 
 if __name__ == "__main__":
