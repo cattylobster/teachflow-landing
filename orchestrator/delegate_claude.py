@@ -107,6 +107,8 @@ def log_delegation(
     returncode: int | None,
     dry_run: bool,
     error: str | None = None,
+    notify_ok: bool | None = None,
+    notify_output: str | None = None,
 ) -> None:
     """Append a delegation event record to task-log.jsonl."""
     entry: dict = {
@@ -126,6 +128,10 @@ def log_delegation(
         entry["returncode"] = returncode
     if error:
         entry["error"] = error
+    if notify_ok is not None:
+        entry["notify_ok"] = notify_ok
+    if notify_output is not None:
+        entry["notify_output"] = notify_output
 
     TASK_LOG.parent.mkdir(parents=True, exist_ok=True)
     with TASK_LOG.open("a", encoding="utf-8") as f:
@@ -151,6 +157,67 @@ def validate_handoff(handoff: dict) -> str | None:
         return f"Handoff execution_tier is '{tier}', not 'claude' — skipping delegation"
 
     return None
+
+
+# ---------------------------------------------------------------------------
+# Wrapper-level notify (enforced regardless of prompt compliance)
+# ---------------------------------------------------------------------------
+
+def extract_summary(output: str, handoff: dict) -> str:
+    """
+    Extract a brief completion summary from Claude's output or the handoff task.
+    Tries to find a STATUS: line first; falls back to the task description.
+    """
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("status:"):
+            return stripped[:120]
+    task = handoff.get("task", "task completed")
+    return task[:100]
+
+
+def notify_openclaw(summary: str, dry_run: bool) -> tuple[bool, str]:
+    """
+    Invoke `openclaw system event --text "..." --mode now` to notify OpenClaw
+    that a delegated Claude task has completed.
+
+    This is the wrapper-level enforcement layer — it fires after Claude exits
+    regardless of whether Claude itself remembered to run the notify command from
+    the prompt. Defense-in-depth: prompt still asks Claude to notify, but this
+    ensures it happens even if Claude forgets.
+
+    Returns (success, output_or_error_message).
+    """
+    text = f"Claude finished: {summary}"
+    cmd = ["openclaw", "system", "event", "--text", text, "--mode", "now"]
+
+    if dry_run:
+        print(f"[dry-run] Would notify: {text}")
+        return (True, "[dry-run]")
+
+    print(f"[delegate_claude] Notifying: {text}")
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            cwd=str(WORKSPACE),
+        )
+        if result.returncode == 0:
+            out = result.stdout.strip()
+            print(f"[delegate_claude] Notify OK: {out or '(no output)'}")
+            return (True, out)
+        else:
+            err = (result.stderr.strip() or result.stdout.strip()) or f"rc={result.returncode}"
+            print(f"[delegate_claude] Notify FAILED (rc={result.returncode}): {err}", file=sys.stderr)
+            return (False, err)
+    except subprocess.TimeoutExpired:
+        print("[delegate_claude] Notify FAILED: timeout after 15s", file=sys.stderr)
+        return (False, "timeout")
+    except FileNotFoundError:
+        print("[delegate_claude] Notify FAILED: 'openclaw' not found in PATH", file=sys.stderr)
+        return (False, "openclaw not found in PATH")
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +316,8 @@ def delegate(
 
     reply_path = None
     returncode = None
+    notify_ok = None
+    notify_output = None
 
     if launch:
         output, returncode = launch_claude(prompt, handoff, dry_run)
@@ -266,6 +335,13 @@ def delegate(
             result["reply_path"] = str(reply_path)
             print(f"[dry-run] Would write reply: {reply_path}")
 
+        # Wrapper-level notify: enforce after Claude exits regardless of prompt compliance.
+        # This fires even if Claude itself forgot to run the notify command from the prompt.
+        summary = extract_summary(output, handoff)
+        notify_ok, notify_output = notify_openclaw(summary, dry_run)
+        result["notify_ok"] = notify_ok
+        result["notify_output"] = notify_output
+
     log_delegation(
         handoff=handoff,
         prompt_path=prompt_path,
@@ -273,6 +349,8 @@ def delegate(
         launched=launch,
         returncode=returncode,
         dry_run=dry_run,
+        notify_ok=notify_ok,
+        notify_output=notify_output,
     )
 
     return result

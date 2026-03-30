@@ -15,6 +15,7 @@ Covers:
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,8 @@ from delegate_claude import (
     validate_handoff,
     write_prompt_artifact,
     write_reply_artifact,
+    extract_summary,
+    notify_openclaw,
 )
 
 
@@ -792,8 +795,9 @@ class TestDelegateClaude(unittest.TestCase):
             result = delegate(handoff, launch=True, dry_run=False)
 
         self.assertTrue(mock_run.called)
-        called_cmd = mock_run.call_args[0][0]
-        self.assertEqual(called_cmd, ["claude", "--print"])
+        # First call is claude --print; second call (if any) is the wrapper-level notify
+        first_call_cmd = mock_run.call_args_list[0][0][0]
+        self.assertEqual(first_call_cmd, ["claude", "--print"])
         self.assertEqual(result["returncode"], 0)
         self.assertTrue(result.get("launched"))
 
@@ -825,6 +829,217 @@ class TestDelegateClaude(unittest.TestCase):
         artifact_path = Path(result.get("prompt_artifact", ""))
         if artifact_path.exists():
             artifact_path.unlink()
+
+
+# ---------------------------------------------------------------------------
+# extract_summary: brief summary extraction from Claude output
+# ---------------------------------------------------------------------------
+
+class TestExtractSummary(unittest.TestCase):
+
+    def _make_handoff(self, task="Refactor the scraper module") -> dict:
+        return {"task": task}
+
+    def test_extracts_status_line(self):
+        output = "Some preamble\nSTATUS: DONE — refactored module\nMore output"
+        result = extract_summary(output, self._make_handoff())
+        self.assertEqual(result, "STATUS: DONE — refactored module")
+
+    def test_case_insensitive_status(self):
+        output = "status: All tests pass\nExtra line"
+        result = extract_summary(output, self._make_handoff())
+        self.assertEqual(result, "status: All tests pass")
+
+    def test_falls_back_to_task_when_no_status(self):
+        output = "No status line here\nJust output"
+        handoff = self._make_handoff(task="Add type hints to scraper")
+        result = extract_summary(output, handoff)
+        self.assertEqual(result, "Add type hints to scraper")
+
+    def test_falls_back_to_task_on_empty_output(self):
+        handoff = self._make_handoff(task="Fix the bug")
+        result = extract_summary("", handoff)
+        self.assertEqual(result, "Fix the bug")
+
+    def test_truncates_long_status_line(self):
+        long_status = "STATUS: " + "x" * 200
+        result = extract_summary(long_status, self._make_handoff())
+        self.assertLessEqual(len(result), 120)
+
+    def test_truncates_long_task(self):
+        long_task = "a" * 200
+        result = extract_summary("", {"task": long_task})
+        self.assertLessEqual(len(result), 100)
+
+    def test_missing_task_uses_default(self):
+        result = extract_summary("", {})
+        self.assertIsInstance(result, str)
+        self.assertGreater(len(result), 0)
+
+
+# ---------------------------------------------------------------------------
+# notify_openclaw: wrapper-level OpenClaw notification
+# ---------------------------------------------------------------------------
+
+class TestNotifyOpenclaw(unittest.TestCase):
+
+    def test_dry_run_returns_success_without_subprocess(self):
+        with patch("delegate_claude.subprocess.run") as mock_run:
+            ok, out = notify_openclaw("test summary", dry_run=True)
+        self.assertTrue(ok)
+        self.assertIn("dry-run", out)
+        mock_run.assert_not_called()
+
+    def test_success_returns_true(self):
+        mock_result = type("R", (), {"stdout": "ok", "returncode": 0, "stderr": ""})()
+        with patch("delegate_claude.subprocess.run", return_value=mock_result):
+            ok, out = notify_openclaw("task done", dry_run=False)
+        self.assertTrue(ok)
+        self.assertEqual(out, "ok")
+
+    def test_failure_nonzero_returns_false(self):
+        mock_result = type("R", (), {"stdout": "", "returncode": 1, "stderr": "connection refused"})()
+        with patch("delegate_claude.subprocess.run", return_value=mock_result):
+            ok, out = notify_openclaw("task done", dry_run=False)
+        self.assertFalse(ok)
+        self.assertIn("connection refused", out)
+
+    def test_timeout_returns_false(self):
+        with patch("delegate_claude.subprocess.run", side_effect=subprocess.TimeoutExpired("openclaw", 15)):
+            ok, out = notify_openclaw("task done", dry_run=False)
+        self.assertFalse(ok)
+        self.assertEqual(out, "timeout")
+
+    def test_not_found_returns_false(self):
+        with patch("delegate_claude.subprocess.run", side_effect=FileNotFoundError):
+            ok, out = notify_openclaw("task done", dry_run=False)
+        self.assertFalse(ok)
+        self.assertIn("not found", out)
+
+    def test_command_uses_openclaw_system_event(self):
+        """Verify the exact command structure sent to subprocess."""
+        mock_result = type("R", (), {"stdout": "ok", "returncode": 0, "stderr": ""})()
+        with patch("delegate_claude.subprocess.run", return_value=mock_result) as mock_run:
+            notify_openclaw("test summary", dry_run=False)
+        called_cmd = mock_run.call_args[0][0]
+        self.assertEqual(called_cmd[:3], ["openclaw", "system", "event"])
+        self.assertIn("--mode", called_cmd)
+        self.assertIn("now", called_cmd)
+        self.assertIn("Claude finished: test summary", " ".join(called_cmd))
+
+
+# ---------------------------------------------------------------------------
+# Wrapper-level notify enforcement in delegate()
+# ---------------------------------------------------------------------------
+
+class TestWrapperLevelNotify(unittest.TestCase):
+    """Verify that delegate() enforces wrapper-level notification after every launch."""
+
+    def _make_eng_handoff(self, **overrides) -> dict:
+        base = {
+            "id": "wrapper-notify-test-001",
+            "from": "main",
+            "to": "engineering",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "status": "pending",
+            "task": "Refactor news processor module",
+            "execution_tier": "claude",
+            "context_files": ["shared/context/BASE-SOUL.md"],
+            "reply_to": "shared/handoffs/main/",
+            "constraints": ["Do not read root MEMORY.md"],
+        }
+        base.update(overrides)
+        return base
+
+    def _cleanup(self, result: dict) -> None:
+        for key in ("prompt_artifact", "reply_path"):
+            p = Path(result.get(key, ""))
+            if p.is_file():
+                p.unlink()
+
+    def test_notify_called_after_successful_launch(self):
+        """notify_openclaw must be called by delegate() after Claude exits successfully."""
+        handoff = self._make_eng_handoff(id="wrapper-notify-success-001")
+        mock_claude = type("R", (), {"stdout": "STATUS: DONE\n", "returncode": 0, "stderr": ""})()
+
+        with patch("delegate_claude.subprocess.run", return_value=mock_claude), \
+             patch("delegate_claude.notify_openclaw", return_value=(True, "ok")) as mock_notify:
+            result = delegate(handoff, launch=True, dry_run=False)
+
+        self.assertTrue(mock_notify.called, "notify_openclaw must be called after launch")
+        self.assertTrue(result.get("notify_ok"))
+        self._cleanup(result)
+
+    def test_notify_called_even_on_claude_error(self):
+        """Wrapper must still notify even when Claude exits non-zero."""
+        handoff = self._make_eng_handoff(id="wrapper-notify-error-001")
+        mock_claude = type("R", (), {"stdout": "", "returncode": 1, "stderr": "error"})()
+
+        with patch("delegate_claude.subprocess.run", return_value=mock_claude), \
+             patch("delegate_claude.notify_openclaw", return_value=(True, "ok")) as mock_notify:
+            result = delegate(handoff, launch=True, dry_run=False)
+
+        self.assertTrue(mock_notify.called, "notify_openclaw must be called even when Claude errors")
+        self.assertEqual(result.get("returncode"), 1)
+        self._cleanup(result)
+
+    def test_notify_not_called_without_launch(self):
+        """No notify should happen when launch=False."""
+        handoff = self._make_eng_handoff(id="wrapper-notify-no-launch-001")
+
+        with patch("delegate_claude.notify_openclaw") as mock_notify:
+            result = delegate(handoff, launch=False, dry_run=False)
+
+        mock_notify.assert_not_called()
+        self.assertNotIn("notify_ok", result)
+        self._cleanup(result)
+
+    def test_notify_dry_run_does_not_call_openclaw(self):
+        """In dry-run mode, notify_openclaw is called but must not invoke real openclaw."""
+        handoff = self._make_eng_handoff(id="wrapper-notify-dry-run-001")
+
+        # In dry-run, subprocess.run for claude is never called (handled by launch_claude)
+        # notify_openclaw itself handles dry_run guard — we test it returns True without subprocess
+        with patch("delegate_claude.subprocess.run") as mock_run:
+            result = delegate(handoff, launch=True, dry_run=True)
+
+        # subprocess.run should never be called in full dry-run
+        mock_run.assert_not_called()
+        self.assertTrue(result.get("notify_ok"), "dry-run notify should return success")
+
+    def test_notify_result_logged_to_task_log(self):
+        """Delegation log entry must include notify_ok after a launch."""
+        log_path = Path(WORKSPACE) / "orchestrator" / "task-log.jsonl"
+        handoff = self._make_eng_handoff(id="wrapper-notify-log-001")
+        mock_claude = type("R", (), {"stdout": "STATUS: DONE\n", "returncode": 0, "stderr": ""})()
+
+        with patch("delegate_claude.subprocess.run", return_value=mock_claude), \
+             patch("delegate_claude.notify_openclaw", return_value=(True, "ok")):
+            result = delegate(handoff, launch=True, dry_run=False)
+
+        with log_path.open() as f:
+            lines = f.read().strip().splitlines()
+        last_entry = json.loads(lines[-1])
+        self.assertIn("notify_ok", last_entry, "task-log entry must record notify_ok")
+        self.assertTrue(last_entry["notify_ok"])
+        self._cleanup(result)
+
+    def test_end_to_end_wrapper_notify_real_openclaw(self):
+        """
+        End-to-end: mock only launch_claude, let real openclaw system event fire.
+        Verifies the wrapper-level notify path reaches the actual OpenClaw gateway.
+        """
+        handoff = self._make_eng_handoff(id="wrapper-notify-e2e-001")
+        fake_output = "STATUS: DONE — wrapper notify e2e test\nCHANGES MADE: none\n"
+
+        with patch("delegate_claude.launch_claude", return_value=(fake_output, 0)):
+            result = delegate(handoff, launch=True, dry_run=False)
+
+        self.assertTrue(
+            result.get("notify_ok"),
+            f"Wrapper-level notify failed end-to-end: {result.get('notify_output')}"
+        )
+        self._cleanup(result)
 
 
 if __name__ == "__main__":
