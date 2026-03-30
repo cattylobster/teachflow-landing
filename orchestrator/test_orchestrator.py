@@ -48,6 +48,7 @@ from delegate_claude import (
     write_reply_artifact,
     extract_summary,
     notify_openclaw,
+    get_delivery_target,
 )
 
 
@@ -476,8 +477,8 @@ class TestBuildPrompt(unittest.TestCase):
     def test_prompt_includes_notify_hook(self):
         """Notify command must be present — it is mandatory in every delegated prompt."""
         prompt = generate_claude_prompt(self._make_handoff())
-        self.assertIn("openclaw system event", prompt)
-        self.assertIn("--mode now", prompt)
+        self.assertIn("openclaw agent", prompt)
+        self.assertIn("--deliver", prompt)
         self.assertIn("Claude finished", prompt)
 
     def test_prompt_notify_is_not_optional(self):
@@ -527,7 +528,7 @@ class TestPromptOwnership(unittest.TestCase):
         """delegate() must use the prompt passed by the caller, not generate its own."""
         handoff = self._make_eng_handoff(id="ownership-caller-prompt-001")
         sentinel = "SENTINEL_TASK_DESCRIPTION_XYZ"
-        custom_prompt = f"# Custom\n\n{sentinel}\n\nopenclaw system event --text \"Claude finished: x\" --mode now\n"
+        custom_prompt = f"# Custom\n\n{sentinel}\n\nopenclaw agent --agent main --message \"Claude finished: x\" --deliver\n"
 
         result = delegate(handoff, launch=False, dry_run=False, prompt=custom_prompt)
         artifact_path = Path(result["prompt_artifact"])
@@ -549,7 +550,7 @@ class TestPromptOwnership(unittest.TestCase):
             self.assertTrue(artifact_path.exists())
             content = artifact_path.read_text()
             self.assertIn("Add type hints to scraper", content)
-            self.assertIn("openclaw system event", content)
+            self.assertIn("openclaw agent", content)
         finally:
             if artifact_path.exists():
                 artifact_path.unlink()
@@ -586,8 +587,8 @@ class TestPromptOwnership(unittest.TestCase):
         try:
             self.assertTrue(artifact_path.exists())
             content = artifact_path.read_text()
-            self.assertIn("openclaw system event", content)
-            self.assertIn("--mode now", content)
+            self.assertIn("openclaw agent", content)
+            self.assertIn("--deliver", content)
         finally:
             if artifact_path.exists():
                 artifact_path.unlink()
@@ -892,40 +893,68 @@ class TestNotifyOpenclaw(unittest.TestCase):
 
     def test_success_returns_true(self):
         mock_result = type("R", (), {"stdout": "ok", "returncode": 0, "stderr": ""})()
-        with patch("delegate_claude.subprocess.run", return_value=mock_result):
-            ok, out = notify_openclaw("task done", dry_run=False)
+        with patch("delegate_claude.get_delivery_target", return_value=("telegram", "8171357497")):
+            with patch("delegate_claude.subprocess.run", return_value=mock_result):
+                ok, out = notify_openclaw("task done", dry_run=False)
         self.assertTrue(ok)
         self.assertEqual(out, "ok")
 
     def test_failure_nonzero_returns_false(self):
         mock_result = type("R", (), {"stdout": "", "returncode": 1, "stderr": "connection refused"})()
-        with patch("delegate_claude.subprocess.run", return_value=mock_result):
-            ok, out = notify_openclaw("task done", dry_run=False)
+        with patch("delegate_claude.get_delivery_target", return_value=("telegram", "8171357497")):
+            with patch("delegate_claude.subprocess.run", return_value=mock_result):
+                ok, out = notify_openclaw("task done", dry_run=False)
         self.assertFalse(ok)
         self.assertIn("connection refused", out)
 
     def test_timeout_returns_false(self):
-        with patch("delegate_claude.subprocess.run", side_effect=subprocess.TimeoutExpired("openclaw", 15)):
-            ok, out = notify_openclaw("task done", dry_run=False)
+        with patch("delegate_claude.get_delivery_target", return_value=("telegram", "8171357497")):
+            with patch("delegate_claude.subprocess.run", side_effect=subprocess.TimeoutExpired("openclaw", 45)):
+                ok, out = notify_openclaw("task done", dry_run=False)
         self.assertFalse(ok)
         self.assertEqual(out, "timeout")
 
     def test_not_found_returns_false(self):
-        with patch("delegate_claude.subprocess.run", side_effect=FileNotFoundError):
-            ok, out = notify_openclaw("task done", dry_run=False)
+        with patch("delegate_claude.get_delivery_target", return_value=("telegram", "8171357497")):
+            with patch("delegate_claude.subprocess.run", side_effect=FileNotFoundError):
+                ok, out = notify_openclaw("task done", dry_run=False)
         self.assertFalse(ok)
         self.assertIn("not found", out)
 
-    def test_command_uses_openclaw_system_event(self):
-        """Verify the exact command structure sent to subprocess."""
+    def test_command_uses_openclaw_agent_deliver(self):
+        """Verify the exact command structure for user-facing delivery via agent turn."""
         mock_result = type("R", (), {"stdout": "ok", "returncode": 0, "stderr": ""})()
-        with patch("delegate_claude.subprocess.run", return_value=mock_result) as mock_run:
-            notify_openclaw("test summary", dry_run=False)
+        with patch("delegate_claude.get_delivery_target", return_value=("telegram", "8171357497")):
+            with patch("delegate_claude.subprocess.run", return_value=mock_result) as mock_run:
+                notify_openclaw("test summary", dry_run=False)
+        called_cmd = mock_run.call_args[0][0]
+        self.assertEqual(called_cmd[:2], ["openclaw", "agent"])
+        self.assertIn("--deliver", called_cmd)
+        self.assertIn("main", called_cmd)
+        self.assertIn("--reply-channel", called_cmd)
+        self.assertIn("telegram", called_cmd)
+        self.assertIn("--reply-to", called_cmd)
+        self.assertIn("8171357497", called_cmd)
+        self.assertIn("Claude finished: test summary", " ".join(called_cmd))
+
+    def test_command_falls_back_to_system_event_when_no_target(self):
+        """When session store has no delivery target, fall back to openclaw system event."""
+        mock_result = type("R", (), {"stdout": "ok", "returncode": 0, "stderr": ""})()
+        with patch("delegate_claude.get_delivery_target", return_value=(None, None)):
+            with patch("delegate_claude.subprocess.run", return_value=mock_result) as mock_run:
+                ok, out = notify_openclaw("task done", dry_run=False)
         called_cmd = mock_run.call_args[0][0]
         self.assertEqual(called_cmd[:3], ["openclaw", "system", "event"])
-        self.assertIn("--mode", called_cmd)
-        self.assertIn("now", called_cmd)
-        self.assertIn("Claude finished: test summary", " ".join(called_cmd))
+        self.assertTrue(ok)
+
+    def test_get_delivery_target_returns_none_on_missing_file(self):
+        """get_delivery_target() returns (None, None) if sessions.json is missing."""
+        import delegate_claude as _dc
+        # Patch Path.home to a non-existent location
+        with patch.object(_dc.Path, "home", return_value=Path("/nonexistent/path")):
+            channel, target = get_delivery_target()
+        self.assertIsNone(channel)
+        self.assertIsNone(target)
 
 
 # ---------------------------------------------------------------------------
@@ -1026,8 +1055,8 @@ class TestWrapperLevelNotify(unittest.TestCase):
 
     def test_end_to_end_wrapper_notify_real_openclaw(self):
         """
-        End-to-end: mock only launch_claude, let real openclaw system event fire.
-        Verifies the wrapper-level notify path reaches the actual OpenClaw gateway.
+        End-to-end: mock only launch_claude, let real openclaw agent --deliver fire.
+        Verifies the wrapper-level notify path delivers a real user-facing assistant update.
         """
         handoff = self._make_eng_handoff(id="wrapper-notify-e2e-001")
         fake_output = "STATUS: DONE — wrapper notify e2e test\nCHANGES MADE: none\n"

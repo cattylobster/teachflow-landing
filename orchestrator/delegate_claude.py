@@ -176,32 +176,82 @@ def extract_summary(output: str, handoff: dict) -> str:
     return task[:100]
 
 
+def get_delivery_target() -> tuple[str | None, str | None]:
+    """
+    Read the last-used delivery target from the main agent's session store.
+
+    Returns (channel, target) e.g. ("telegram", "8171357497"), or (None, None)
+    if the session store can't be read or has no delivery context.
+
+    This is used to pass --reply-channel / --reply-to to `openclaw agent --deliver`
+    explicitly, which is required when the gateway runs in remote/non-local mode.
+    """
+    sessions_path = (
+        Path.home() / ".openclaw" / "agents" / "main" / "sessions" / "sessions.json"
+    )
+    try:
+        data = json.loads(sessions_path.read_text(encoding="utf-8"))
+        main_session = data.get("agent:main:main", {})
+        last_to: str = main_session.get("lastTo", "")
+        if ":" in last_to:
+            channel, target = last_to.split(":", 1)
+            if channel and target:
+                return (channel, target)
+    except Exception:
+        pass
+    return (None, None)
+
+
 def notify_openclaw(summary: str, dry_run: bool) -> tuple[bool, str]:
     """
-    Invoke `openclaw system event --text "..." --mode now` to notify OpenClaw
-    that a delegated Claude task has completed.
+    Deliver a real user-facing assistant update via `openclaw agent --agent main
+    --message "..." --deliver` after a delegated Claude task completes.
 
     This is the wrapper-level enforcement layer — it fires after Claude exits
     regardless of whether Claude itself remembered to run the notify command from
     the prompt. Defense-in-depth: prompt still asks Claude to notify, but this
     ensures it happens even if Claude forgets.
 
+    Uses `openclaw agent --deliver` (not `openclaw system event`) so that the
+    completion triggers an actual agent turn and delivers a real assistant reply
+    back to the user's channel (e.g. Telegram). Internal system events do not
+    produce a visible user-facing response; an agent turn does.
+
+    The delivery target is resolved from the session store so we don't hardcode
+    a phone number or chat ID in this module.
+
     Returns (success, output_or_error_message).
     """
     text = f"Claude finished: {summary}"
-    cmd = ["openclaw", "system", "event", "--text", text, "--mode", "now"]
 
     if dry_run:
         print(f"[dry-run] Would notify: {text}")
         return (True, "[dry-run]")
 
-    print(f"[delegate_claude] Notifying: {text}")
+    channel, target = get_delivery_target()
+    if channel and target:
+        cmd = [
+            "openclaw", "agent",
+            "--agent", "main",
+            "--message", text,
+            "--deliver",
+            "--reply-channel", channel,
+            "--reply-to", target,
+            "--timeout", "30",
+        ]
+        print(f"[delegate_claude] Notifying (agent deliver → {channel}:{target}): {text}")
+    else:
+        # Fallback: session store unavailable — fire system event so the agent
+        # at least wakes up even if delivery channel is unknown.
+        cmd = ["openclaw", "system", "event", "--text", text, "--mode", "now"]
+        print(f"[delegate_claude] Notifying (system event fallback — no session target): {text}")
+
     try:
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=45,
             cwd=str(WORKSPACE),
         )
         if result.returncode == 0:
@@ -213,7 +263,7 @@ def notify_openclaw(summary: str, dry_run: bool) -> tuple[bool, str]:
             print(f"[delegate_claude] Notify FAILED (rc={result.returncode}): {err}", file=sys.stderr)
             return (False, err)
     except subprocess.TimeoutExpired:
-        print("[delegate_claude] Notify FAILED: timeout after 15s", file=sys.stderr)
+        print("[delegate_claude] Notify FAILED: timeout after 45s", file=sys.stderr)
         return (False, "timeout")
     except FileNotFoundError:
         print("[delegate_claude] Notify FAILED: 'openclaw' not found in PATH", file=sys.stderr)
