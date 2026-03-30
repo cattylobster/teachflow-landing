@@ -25,6 +25,8 @@
 - templates/
 - AGENT-ARCHITECTURE-PLAN.md
 
-## Current Known Constraint
-- Port 2222 is open, but OpenClaw gateway is not exposed there
-- OpenClaw gateway is listening on tailnet IP:18789, so local loopback notify hooks may fail depending on bind/routing
+## Gateway / Notify Status (updated 2026-03-30 ~22:10 GMT+8)
+- openclaw.json gateway.bind was "tailscale" → changed to "loopback"; gateway restarted at 20:24 GMT+8
+- Gateway now listening on ws://127.0.0.1:18789 (loopback) — verified working
+- `openclaw system event --text "..." --mode now` returns ok, exit 0
+- Port 2222 is SSH; not related to OpenClaw gateway
