@@ -1,0 +1,13 @@
+{
+  "id": "eng-manual-test-001.reply",
+  "in_reply_to": "eng-manual-test-001",
+  "from": "engineering",
+  "to": "main",
+  "status": "done",
+  "summary": "Manual handoff format is readable and reply path works as expected.",
+  "artifacts": [],
+  "notes": [
+    "No production files changed",
+    "Workflow remained additive"
+  ]
+}
